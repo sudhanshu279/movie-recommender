@@ -16,7 +16,6 @@ import streamlit as st
 
 from src.data import load_movielens
 from src.features import FEATURE_COLUMNS, build_features
-from src.retrieval import find_movies_by_title
 
 st.set_page_config(page_title="Two-Stage Movie Recommender", layout="wide")
 st.title("🎬 Two-Stage Movie Recommender")
@@ -55,41 +54,46 @@ tab_similar, tab_user = st.tabs(
 
 with tab_similar:
     st.subheader("Type a movie you liked to find similar movies")
-    query = st.text_input(
-        "Movie title",
-        value="Toy Story",
-        placeholder="e.g., Matrix, Godfather, Jurassic Park, Titanic",
-    )
-    sim_k = st.slider(
-        "Number of similar movies", min_value=5, max_value=20, value=10, key="sim_k"
+    movie_options = movies.sort_values("title").reset_index(drop=True)
+    options = {
+        f"{row['title']} ({row['genres']})": int(row["movie_id"])
+        for _, row in movie_options.iterrows()
+    }
+    labels = list(options.keys())
+    default_idx = next(
+        (i for i, label in enumerate(labels) if label.startswith("Toy Story (1995)")),
+        0,
     )
 
-    if query.strip():
-        matches = find_movies_by_title(query, movies, limit=15)
-        if matches.empty:
-            st.warning(f"No movies found matching '{query}'. Try another title.")
+    ctrl1, ctrl2 = st.columns([2, 1])
+    with ctrl1:
+        selected_label = st.selectbox(
+            "Search movie (start typing for live suggestions)",
+            labels,
+            index=default_idx,
+            placeholder="Start typing a movie title, e.g. Matrix, Godfather, Titanic...",
+        )
+    with ctrl2:
+        sim_k = st.slider(
+            "Number of similar movies", min_value=5, max_value=20, value=10, key="sim_k"
+        )
+
+    if selected_label:
+        selected_id = options[selected_label]
+        sim_results = retriever.similar_movies(selected_id, k=sim_k)
+        if not sim_results:
+            st.info(
+                "This movie has no training interactions in the SVD embeddings yet."
+            )
         else:
-            options = {
-                f"{row['title']} ({row['genres']})": int(row["movie_id"])
-                for _, row in matches.iterrows()
-            }
-            selected_label = st.selectbox("Select matching movie", list(options.keys()))
-            selected_id = options[selected_label]
-
-            sim_results = retriever.similar_movies(selected_id, k=sim_k)
-            if not sim_results:
-                st.info(
-                    "This movie has no training interactions in the SVD embeddings yet."
-                )
-            else:
-                sim_df = pd.DataFrame(sim_results, columns=["movie_id", "similarity"])
-                sim_df = sim_df.merge(movies, on="movie_id", how="left")
-                sim_df["similarity"] = sim_df["similarity"].round(4)
-                st.dataframe(
-                    sim_df[["title", "genres", "similarity"]],
-                    use_container_width=True,
-                    hide_index=True,
-                )
+            sim_df = pd.DataFrame(sim_results, columns=["movie_id", "similarity"])
+            sim_df = sim_df.merge(movies, on="movie_id", how="left")
+            sim_df["similarity"] = sim_df["similarity"].round(4)
+            st.dataframe(
+                sim_df[["title", "genres", "similarity"]],
+                use_container_width=True,
+                hide_index=True,
+            )
 
 with tab_user:
     st.subheader("Compare Stage 1 Retrieval vs. Stage 2 Re-Ranking")
