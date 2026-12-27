@@ -10,10 +10,11 @@ import numpy as np
 import pandas as pd
 
 from src.data import download_movielens, load_movielens, time_split
-from src.evaluate import ndcg_at_k, recall_at_k
+from src.evaluate import mrr_at_k, ndcg_at_k, recall_at_k
 from src.features import FEATURE_COLUMNS, build_features
 from src.ranking import MovieRanker
 from src.retrieval import CandidateRetriever
+from src.tracking import log_training_run
 
 
 def _build_ranking_dataset(
@@ -69,6 +70,9 @@ def train_and_evaluate(
     n_factors: int = 64,
     n_candidates: int = 50,
     max_eval_users: int = 400,
+    n_estimators: int = 100,
+    learning_rate: float = 0.05,
+    log_mlflow: bool = True,
 ) -> dict:
     """Run full two-stage training, evaluate Stage 1 vs Stage 1+2, and save artifacts."""
     dataset_dir = download_movielens(data_dir)
@@ -88,7 +92,7 @@ def train_and_evaluate(
         n_candidates=n_candidates,
         max_users=max_eval_users,
     )
-    ranker = MovieRanker(n_estimators=100, learning_rate=0.05).fit(
+    ranker = MovieRanker(n_estimators=n_estimators, learning_rate=learning_rate).fit(
         X_val[FEATURE_COLUMNS], y_val, group=group_val
     )
 
@@ -108,10 +112,11 @@ def train_and_evaluate(
 
     recalls_50: list[float] = []
     stage1_ndcg_10: list[float] = []
+    stage1_mrr_10: list[float] = []
     stage2_ndcg_10: list[float] = []
+    stage2_mrr_10: list[float] = []
 
     test_rows: list[dict] = []
-    stage1_by_user: dict[int, list[int]] = {}
     for uid in eval_users:
         relevant = test_pos[uid]
         cands = retriever.retrieve(uid, k=n_candidates, exclude_seen=True)
@@ -119,9 +124,9 @@ def train_and_evaluate(
             continue
 
         stage1_ids = [mid for mid, _ in cands]
-        stage1_by_user[uid] = stage1_ids
         recalls_50.append(recall_at_k(stage1_ids, relevant, k=n_candidates))
         stage1_ndcg_10.append(ndcg_at_k(stage1_ids, relevant, k=10))
+        stage1_mrr_10.append(mrr_at_k(stage1_ids, relevant, k=10))
 
         for mid, sc in cands:
             test_rows.append(
@@ -137,22 +142,41 @@ def train_and_evaluate(
             reranked = group.sort_values("stage2_score", ascending=False)
             stage2_ids = [int(mid) for mid in reranked["movie_id"]]
             stage2_ndcg_10.append(ndcg_at_k(stage2_ids, test_pos[int(uid)], k=10))
+            stage2_mrr_10.append(mrr_at_k(stage2_ids, test_pos[int(uid)], k=10))
 
     metrics = {
         "n_eval_users": len(stage1_ndcg_10),
         "stage1_recall_at_50": float(np.mean(recalls_50)) if recalls_50 else 0.0,
         "stage1_ndcg_at_10": float(np.mean(stage1_ndcg_10)) if stage1_ndcg_10 else 0.0,
+        "stage1_mrr_at_10": float(np.mean(stage1_mrr_10)) if stage1_mrr_10 else 0.0,
         "stage2_ndcg_at_10": float(np.mean(stage2_ndcg_10)) if stage2_ndcg_10 else 0.0,
+        "stage2_mrr_at_10": float(np.mean(stage2_mrr_10)) if stage2_mrr_10 else 0.0,
     }
 
     out = Path(artifacts_dir)
     out.mkdir(parents=True, exist_ok=True)
-    with open(out / "retriever.pkl", "wb") as f:
+    retriever_path = out / "retriever.pkl"
+    ranker_path = out / "ranker.pkl"
+    metrics_path = out / "metrics.json"
+    with open(retriever_path, "wb") as f:
         pickle.dump(retriever, f)
-    with open(out / "ranker.pkl", "wb") as f:
+    with open(ranker_path, "wb") as f:
         pickle.dump(ranker, f)
-    with open(out / "metrics.json", "w", encoding="utf-8") as f:
+    with open(metrics_path, "w", encoding="utf-8") as f:
         json.dump(metrics, f, indent=2)
+
+    if log_mlflow:
+        log_training_run(
+            params={
+                "n_factors": n_factors,
+                "n_candidates": n_candidates,
+                "max_eval_users": max_eval_users,
+                "n_estimators": n_estimators,
+                "learning_rate": learning_rate,
+            },
+            metrics=metrics,
+            artifact_paths=[str(retriever_path), str(ranker_path), str(metrics_path)],
+        )
 
     return metrics
 

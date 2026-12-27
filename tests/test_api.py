@@ -102,3 +102,48 @@ def test_similar_movies_not_found():
     resp = client.get("/similar?title=nonexistent_xyz&k=2")
     assert resp.status_code == 404
 
+
+def test_session_lifecycle_cache_invalidation_and_monitoring():
+    client = _build_test_client()
+
+    # Create simulated session
+    create = client.post(
+        "/sessions",
+        json={"user_id": 1, "traffic_source": "simulated"},
+    )
+    assert create.status_code == 200
+    sid = create.json()["session_id"]
+
+    # First recommendation call is a cache miss; second is a cache hit
+    r1 = client.get(f"/sessions/{sid}/recommendations?k=2")
+    assert r1.status_code == 200
+    assert r1.json()["cache_hit"] is False
+
+    r2 = client.get(f"/sessions/{sid}/recommendations?k=2")
+    assert r2.status_code == 200
+    assert r2.json()["cache_hit"] is True
+
+    # Recording a click event invalidates the session cache
+    ev = client.post(
+        f"/sessions/{sid}/events",
+        json={"event_type": "click", "movie_id": 13, "traffic_source": "simulated"},
+    )
+    assert ev.status_code == 200
+    assert ev.json()["cache_invalidated"] is True
+    assert ev.json()["invalidated_rec_keys"] >= 1
+
+    # Next recommendation call recomputes (cache miss)
+    r3 = client.get(f"/sessions/{sid}/recommendations?k=2")
+    assert r3.status_code == 200
+    assert r3.json()["cache_hit"] is False
+
+    # Real traffic request is tracked separately from simulated
+    real_rec = client.get("/recommend/1?k=2", headers={"X-Traffic-Source": "real"})
+    assert real_rec.status_code == 200
+
+    metrics = client.get("/metrics/summary").json()
+    assert metrics["simulated"]["recommendation_clicks"] == 1
+    assert metrics["real"]["recommendation_clicks"] == 0
+    assert metrics["real"]["recommendation_impressions"] == 1
+
+

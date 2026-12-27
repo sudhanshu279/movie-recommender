@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import pickle
 import sys
 from pathlib import Path
@@ -12,10 +13,14 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 import pandas as pd
+import requests
 import streamlit as st
 
 from src.data import load_movielens
 from src.features import FEATURE_COLUMNS, build_features
+from src.session import SessionEvent, SessionRecommender, SessionState
+
+API_BASE_URL = os.getenv("API_BASE_URL", "").rstrip("/")
 
 st.set_page_config(page_title="Two-Stage Movie Recommender", layout="wide")
 st.title("🎬 Two-Stage Movie Recommender")
@@ -31,11 +36,17 @@ def load_assets():
     metrics = {}
     if (artifacts / "metrics.json").exists():
         metrics = json.loads((artifacts / "metrics.json").read_text(encoding="utf-8"))
+    benchmarks = []
+    if (artifacts / "benchmark_results.json").exists():
+        benchmarks = json.loads(
+            (artifacts / "benchmark_results.json").read_text(encoding="utf-8")
+        )
     ratings, movies = load_movielens("data/ml-1m")
-    return retriever, ranker, metrics, ratings, movies
+    sess_rec = SessionRecommender(retriever, ranker, ratings, movies)
+    return retriever, ranker, metrics, benchmarks, ratings, movies, sess_rec
 
 
-retriever, ranker, metrics, ratings, movies = load_assets()
+retriever, ranker, metrics, benchmarks, ratings, movies, sess_rec = load_assets()
 
 if metrics:
     col1, col2, col3 = st.columns(3)
@@ -48,8 +59,20 @@ if metrics:
         delta=f"{delta:+.4f}",
     )
 
-tab_similar, tab_user = st.tabs(
-    ["🔎 Find Similar Movies", "👤 Personalized (By User ID)"]
+traffic_source = st.sidebar.selectbox(
+    "Traffic source tag",
+    ["real", "simulated"],
+    help="Distinguish simulated demo traffic from real user traffic in monitoring.",
+)
+
+tab_similar, tab_session, tab_user, tab_bench, tab_monitor = st.tabs(
+    [
+        "🔎 Find Similar Movies",
+        "⚡ Real-Time Session",
+        "👤 Personalized (By User ID)",
+        "📊 Model Comparison",
+        "📡 Monitoring",
+    ]
 )
 
 with tab_similar:
@@ -91,6 +114,104 @@ with tab_similar:
             sim_df["similarity"] = sim_df["similarity"].round(4)
             st.dataframe(
                 sim_df[["title", "genres", "similarity"]],
+                use_container_width=True,
+                hide_index=True,
+            )
+
+with tab_session:
+    st.subheader("Real-Time Session Recommendations")
+    st.caption(
+        "Record clicks, searches, likes, and watch duration to watch the Top 10 update immediately."
+    )
+
+    if "active_session" not in st.session_state:
+        st.session_state.active_session = SessionState(traffic_source=traffic_source)
+    state: SessionState = st.session_state.active_session
+
+    movie_options = movies.sort_values("title").reset_index(drop=True)
+    sess_options = {
+        f"{row['title']}": int(row["movie_id"]) for _, row in movie_options.iterrows()
+    }
+
+    c1, c2, c3, c4 = st.columns([2, 1, 1, 1])
+    with c1:
+        sess_movie_label = st.selectbox(
+            "Movie", list(sess_options.keys()), key="sess_movie"
+        )
+    with c2:
+        sess_event_type = st.selectbox(
+            "Event", ["click", "like", "watch", "search"], key="sess_event_type"
+        )
+    with c3:
+        watch_sec = st.number_input(
+            "Watch sec", min_value=0, max_value=18000, value=600, step=60
+        )
+    with c4:
+        search_q = st.text_input("Search query (optional)", value="")
+
+    b1, b2 = st.columns([1, 4])
+    with b1:
+        if st.button("Add Event", type="primary"):
+            ev = SessionEvent(
+                event_type=sess_event_type,
+                movie_id=None
+                if (sess_event_type == "search" and search_q.strip())
+                else sess_options[sess_movie_label],
+                query=search_q.strip() or None,
+                watch_duration_sec=float(watch_sec) if sess_event_type == "watch" else 0.0,
+                traffic_source=traffic_source,
+            )
+            state.add_event(ev)
+            if API_BASE_URL:
+                try:
+                    if "api_session_id" not in st.session_state:
+                        r = requests.post(
+                            f"{API_BASE_URL}/sessions",
+                            json={"traffic_source": traffic_source},
+                            timeout=3,
+                        )
+                        if r.ok:
+                            st.session_state.api_session_id = r.json()["session_id"]
+                    if "api_session_id" in st.session_state:
+                        requests.post(
+                            f"{API_BASE_URL}/sessions/{st.session_state.api_session_id}/events",
+                            json=ev.to_dict(),
+                            headers={"X-Traffic-Source": traffic_source},
+                            timeout=3,
+                        )
+                except Exception:
+                    pass
+    with b2:
+        if st.button("Reset Session"):
+            st.session_state.active_session = SessionState(traffic_source=traffic_source)
+            st.session_state.pop("api_session_id", None)
+            state = st.session_state.active_session
+
+    left_s, right_s = st.columns([1, 2])
+    with left_s:
+        st.markdown(f"**Session Events ({len(state.events)})**")
+        if state.events:
+            ev_rows = []
+            title_map = dict(zip(movies["movie_id"], movies["title"]))
+            for ev in reversed(state.events):
+                ev_rows.append(
+                    {
+                        "event": ev.event_type,
+                        "movie/query": title_map.get(ev.movie_id, ev.query or ""),
+                        "watch_s": int(ev.watch_duration_sec),
+                        "source": ev.traffic_source,
+                    }
+                )
+            st.dataframe(pd.DataFrame(ev_rows), use_container_width=True, hide_index=True)
+        else:
+            st.info("Add a click, like, watch, or search event to personalize this session.")
+    with right_s:
+        st.markdown("**Updated Top 10 Recommendations**")
+        recs = sess_rec.recommend(state, k=10)
+        if recs:
+            rec_df = pd.DataFrame(recs).merge(movies, on="movie_id", how="left")
+            st.dataframe(
+                rec_df[["title", "genres", "session_score", "stage2_score", "final_score"]],
                 use_container_width=True,
                 hide_index=True,
             )
@@ -155,3 +276,44 @@ with tab_user:
             use_container_width=True,
             hide_index=True,
         )
+
+with tab_bench:
+    st.subheader("5-Model Chronological Split Comparison")
+    if not benchmarks:
+        st.info(
+            "Run `python -m src.benchmark` to generate `artifacts/benchmark_results.json`."
+        )
+    else:
+        bdf = pd.DataFrame(benchmarks)
+        st.dataframe(bdf, use_container_width=True, hide_index=True)
+        metric_cols = [c for c in ["recall_at_10", "ndcg_at_10", "mrr_at_10"] if c in bdf.columns]
+        if metric_cols:
+            st.bar_chart(bdf.set_index("model")[metric_cols])
+
+with tab_monitor:
+    st.subheader("Live API Monitoring (Real vs. Simulated Traffic)")
+    if not API_BASE_URL:
+        st.info(
+            "Set `API_BASE_URL=http://api:8000` (configured automatically in Docker Compose) "
+            "to inspect live FastAPI latency, request counts, coverage, and CTR."
+        )
+    else:
+        try:
+            resp = requests.get(f"{API_BASE_URL}/metrics/summary", timeout=3)
+            resp.raise_for_status()
+            summary = resp.json()
+            c_all, c_real, c_sim = st.columns(3)
+            for col, label, key in [
+                (c_all, "Overall", "overall"),
+                (c_real, "Real Traffic", "real"),
+                (c_sim, "Simulated Demo", "simulated"),
+            ]:
+                data = summary.get(key, {})
+                with col:
+                    st.markdown(f"**{label}**")
+                    st.metric("Requests", data.get("request_count", 0))
+                    st.metric("Avg Latency (ms)", f"{data.get('avg_latency_ms', 0):.2f}")
+                    st.metric("Coverage", f"{data.get('coverage', 0):.4f}")
+                    st.metric("CTR", f"{data.get('ctr', 0):.4f}")
+        except Exception as exc:
+            st.warning(f"Could not reach API monitoring endpoint: {exc}")

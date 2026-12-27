@@ -1,86 +1,77 @@
 # Two-Stage Movie Recommendation System
 
-An end-to-end, production-style **two-stage recommender system** built on **MovieLens 1M** using **SVD + FAISS** for fast candidate retrieval and **LightGBM (`lambdarank`)** for re-ranking, served through **FastAPI** and an interactive **Streamlit** demo UI.
+An end-to-end, production-style **two-stage recommender system** built on **MovieLens 1M** using **SVD + FAISS** for fast candidate retrieval and **LightGBM (`lambdarank`)** for re-ranking—extended with **real-time session recommendations, PostgreSQL + Alembic migrations, Redis caching, 5-model benchmarking, MLflow tracking, monitoring, Docker Compose, AWS EC2 deployment, and GitHub Actions CI/CD**.
 
 ## Architecture
 
 ```text
-User Request
-     │
-     ▼
-Stage 1: Candidate Generation (src/retrieval.py)
-  • TruncatedSVD (64-dim user/movie embeddings)
-  • FAISS IndexFlatIP inner-product search (~0.8 ms/user)
-  • Cold-start user fallback → popular movies
-  • Output: Top 50 unseen candidate movies
-     │
-     ▼
-Stage 2: Re-Ranking (src/features.py + src/ranking.py)
-  • Features: retrieval_score, user/movie stats, release_year,
-    num_genres, user_genre_affinity (cold-start movie safe)
-  • LightGBM LGBMRanker (objective="lambdarank")
-  • Output: Top 10 re-ranked movie recommendations
-     │
-     ▼
-Serving (app/api.py + app/ui.py)
-  • FastAPI: GET /recommend/{user_id}?k=10
-  • Streamlit UI: Watch history vs. Stage 1 vs. Stage 2 side-by-side
+Streamlit UI (app/ui.py)
+   │  • Find Similar Movies (live autocomplete)
+   │  • Real-Time Session Recommendations (click / search / like / watch)
+   │  • Personalized Two-Stage View (Stage 1 vs. Stage 2)
+   │  • 5-Model Comparison & Live Monitoring
+   ▼
+FastAPI Service (app/api.py)
+   ├── Redis Cache (src/cache.py)      ── active sessions & recs + invalidation on events
+   ├── PostgreSQL (src/db.py + alembic/)── movies, sessions, user_events, rec & API logs
+   ├── Monitoring (src/monitoring.py)  ── latency, RPS, coverage, CTR (real vs. simulated)
+   └── ML Core (preserved)
+         ├── Stage 1: TruncatedSVD + FAISS (src/retrieval.py)
+         ├── Stage 2: Feature engineering + LightGBM Ranker (src/features.py, src/ranking.py)
+         └── Real-Time Session Blending (src/session.py)
 ```
 
-## Benchmark Results (MovieLens 1M)
+## 5-Model Benchmark (MovieLens 1M, Chronological Split)
 
-Evaluated chronologically (no future-data leakage) across **400 held-out test users**:
+Evaluated identically across **300 held-out test users** (`python -m src.benchmark`, tracked in MLflow):
 
-| Stage | Metric | Score |
-| :--- | :--- | ---: |
-| Stage 1 (SVD + FAISS) | `Recall@50` | **0.1851** |
-| Stage 1 (SVD + FAISS) | `NDCG@10` | **0.2345** |
-| Stage 1 + Stage 2 (LightGBM Ranker) | `NDCG@10` | **0.2443** (+4.2% lift) |
+| Model | `Recall@10` | `NDCG@10` | `MRR@10` | Avg Latency |
+| :--- | ---: | ---: | ---: | ---: |
+| `popularity` | 0.0470 | 0.2329 | 0.3806 | 0.01 ms |
+| `item_knn` | 0.0603 | **0.2588** | 0.4072 | 7.63 ms |
+| `svd` (Stage 1) | **0.0636** | 0.2319 | **0.4162** | **0.11 ms** |
+| `svd_lightgbm` (Stage 1 + 2) | 0.0634 | 0.2339 | 0.3936 | 5.45 ms |
+| `gru4rec` (PyTorch GRU) | 0.0497 | 0.2194 | 0.3598 | 0.51 ms |
 
-## Project Structure
+## Key Components
 
-```text
-movie-recommender/
-├── app/
-│   ├── api.py          # FastAPI recommendation service
-│   └── ui.py           # Streamlit interactive demo
-├── src/
-│   ├── data.py         # MovieLens 1M download, loader & time-based split
-│   ├── retrieval.py    # Stage 1: TruncatedSVD + FAISS IndexFlatIP
-│   ├── features.py     # Stage 2: Leak-free user/movie/genre features
-│   ├── ranking.py      # Stage 2: LightGBM LambdaRank
-│   ├── evaluate.py     # Recall@K & NDCG@K metrics
-│   └── train.py        # End-to-end train, eval & artifact export
-├── tests/              # pytest unit tests (18 tests)
-├── artifacts/          # Saved models & metrics.json (gitignored)
-├── data/               # MovieLens 1M dataset (gitignored)
-└── requirements.txt
-```
+1. **Real-Time Session Recommendations (`src/session.py`)** — tracks `click`, `search`, `like`, and `watch` (with `watch_duration_sec`), computes a recency-weighted SVD preference vector, excludes already-interacted movies, and blends with LightGBM re-ranking.
+2. **PostgreSQL & Alembic (`src/db.py`, `alembic/`)** — persists `movies`, `sessions`, `user_events`, `recommendation_logs`, and `api_request_logs` with versioned migrations.
+3. **Redis Caching (`src/cache.py`)** — caches active session state and recommendation lists; invalidates `session:{id}:*` automatically when new session events arrive.
+4. **Model Comparison (`src/baselines.py`, `src/benchmark.py`)** — compares Popularity, Item-KNN, SVD, SVD + LightGBM, and PyTorch GRU4Rec on `Recall@10`, `NDCG@10`, `MRR@10`, and latency.
+5. **MLflow (`src/tracking.py`)** — tracks parameters, metrics, and model artifacts to `sqlite:///mlruns/mlflow.db` (configurable via `MLFLOW_TRACKING_URI`).
+6. **Monitoring (`src/monitoring.py`)** — tracks latency (avg/p50/p95), request counts, recommendation coverage, cache hit rate, and CTR—strictly separating `real` and `simulated` traffic via `X-Traffic-Source`.
+7. **Docker & AWS EC2 (`docker-compose.yml`, `deploy/ec2/`)** — runs PostgreSQL, Redis, FastAPI, and Streamlit on one start/stop EC2 instance for interviews.
+8. **CI/CD (`.github/workflows/ci-cd.yml`)** — runs `pytest` and builds Docker images on every push; EC2 deployment is gated behind a manually approved `production` GitHub Environment.
 
-## Quickstart
+## Quickstart (Local)
 
 ```bash
-# 1. Install dependencies
 python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
+source .venv/bin/activate
+pip install -r requirements.txt
 
-# 2. Run unit tests
-.venv/bin/pytest -v
+pytest -v
+python -m src.train
+python -m src.benchmark
 
-# 3. Download MovieLens 1M, train both stages, and export artifacts
-.venv/bin/python -m src.train
+# View MLflow experiments
+mlflow ui --backend-store-uri sqlite:///mlruns/mlflow.db
 
-# 4. Run the FastAPI server
-.venv/bin/uvicorn app.api:app --reload
-
-# 5. Launch the Streamlit demo UI
-.venv/bin/streamlit run app/ui.py
+# Run API and UI
+uvicorn app.api:app --reload
+streamlit run app/ui.py
 ```
 
-## API Example
+## Quickstart (Docker Compose)
 
 ```bash
-curl "http://localhost:8000/recommend/1?k=5"
+cp .env.example .env
+docker compose up -d --build
 ```
 
-Returns JSON with `user_id`, `cold_start`, and the top-K `recommendations` including `movie_id`, `title`, `genres`, `stage1_score`, and `stage2_score`.
+- Streamlit UI: `http://localhost:8501`
+- FastAPI Docs: `http://localhost:8000/docs`
+- Monitoring Summary: `http://localhost:8000/metrics/summary`
+
+See [deploy/ec2/README.md](deploy/ec2/README.md) for the single-instance AWS EC2 start/stop interview deployment guide.

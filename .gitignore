@@ -5,3 +5,5 @@ __pycache__/
 data/
 artifacts/
 *.zip
+mlruns/
+.env

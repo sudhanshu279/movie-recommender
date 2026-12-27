@@ -31,3 +31,14 @@ def ndcg_at_k(recommended: list[int], relevant: set[int], k: int) -> float:
     ideal_hits = min(len(relevant), k)
     idcg = sum(1.0 / math.log2(rank + 1) for rank in range(1, ideal_hits + 1))
     return dcg / idcg if idcg > 0.0 else 0.0
+
+
+def mrr_at_k(recommended: list[int], relevant: set[int], k: int) -> float:
+    """Mean Reciprocal Rank at ``k`` (1 / rank of the first relevant item)."""
+    if k <= 0 or not recommended or not relevant:
+        return 0.0
+    for rank, item in enumerate(recommended[:k], start=1):
+        if item in relevant:
+            return 1.0 / rank
+    return 0.0
+
