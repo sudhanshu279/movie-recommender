@@ -401,6 +401,36 @@ def create_app(
             )
         return payload
 
+    @app.get("/sessions")
+    def list_sessions(limit: int = Query(default=20, ge=1, le=100)) -> dict:
+        if db is not None:
+            return {"source": "postgres", "sessions": db.list_recent_sessions(limit=limit)}
+        recent = sorted(
+            in_memory_sessions.values(),
+            key=lambda s: s.updated_at,
+            reverse=True,
+        )[:limit]
+        return {
+            "source": "memory",
+            "sessions": [
+                {
+                    "session_id": s.session_id,
+                    "user_id": s.user_id,
+                    "traffic_source": s.traffic_source,
+                    "event_count": len(s.events),
+                    "created_at": s.created_at,
+                    "updated_at": s.updated_at,
+                }
+                for s in recent
+            ],
+        }
+
+    @app.get("/db/stats")
+    def db_stats() -> dict:
+        if db is None:
+            return {"enabled": False, "stats": None}
+        return {"enabled": True, "stats": db.get_stats()}
+
     @app.get("/metrics/summary")
     def metrics_summary() -> dict:
         return active_monitor.summary()

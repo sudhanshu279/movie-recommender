@@ -78,6 +78,20 @@ def test_db_repository_persists_movies_sessions_events_and_logs(tmp_path):
     assert len(loaded.events) == 1
     assert loaded.events[0].event_type == "watch"
     assert loaded.events[0].watch_duration_sec == 900.0
+
+    stats = repo.get_stats()
+    assert stats["movies"] == 2
+    assert stats["sessions"] == 1
+    assert stats["user_events"] == 1
+    assert stats["simulated_events"] == 1
+    assert stats["real_events"] == 0
+    assert stats["recommendation_logs"] == 1
+    assert stats["api_request_logs"] == 1
+
+    recent = repo.list_recent_sessions(limit=5)
+    assert len(recent) == 1
+    assert recent[0]["session_id"] == state.session_id
+    assert recent[0]["event_count"] == 1
     repo.close()
 
 

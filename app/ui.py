@@ -128,6 +128,28 @@ with tab_session:
         st.session_state.active_session = SessionState(traffic_source=traffic_source)
     state: SessionState = st.session_state.active_session
 
+    def _record_event(ev: SessionEvent) -> None:
+        state.add_event(ev)
+        if API_BASE_URL:
+            try:
+                if "api_session_id" not in st.session_state:
+                    r = requests.post(
+                        f"{API_BASE_URL}/sessions",
+                        json={"traffic_source": traffic_source},
+                        timeout=3,
+                    )
+                    if r.ok:
+                        st.session_state.api_session_id = r.json()["session_id"]
+                if "api_session_id" in st.session_state:
+                    requests.post(
+                        f"{API_BASE_URL}/sessions/{st.session_state.api_session_id}/events",
+                        json=ev.to_dict(),
+                        headers={"X-Traffic-Source": traffic_source},
+                        timeout=3,
+                    )
+            except Exception:
+                pass
+
     movie_options = movies.sort_values("title").reset_index(drop=True)
     sess_options = {
         f"{row['title']}": int(row["movie_id"]) for _, row in movie_options.iterrows()
@@ -161,35 +183,38 @@ with tab_session:
                 watch_duration_sec=float(watch_sec) if sess_event_type == "watch" else 0.0,
                 traffic_source=traffic_source,
             )
-            state.add_event(ev)
-            if API_BASE_URL:
-                try:
-                    if "api_session_id" not in st.session_state:
-                        r = requests.post(
-                            f"{API_BASE_URL}/sessions",
-                            json={"traffic_source": traffic_source},
-                            timeout=3,
-                        )
-                        if r.ok:
-                            st.session_state.api_session_id = r.json()["session_id"]
-                    if "api_session_id" in st.session_state:
-                        requests.post(
-                            f"{API_BASE_URL}/sessions/{st.session_state.api_session_id}/events",
-                            json=ev.to_dict(),
-                            headers={"X-Traffic-Source": traffic_source},
-                            timeout=3,
-                        )
-                except Exception:
-                    pass
+            _record_event(ev)
     with b2:
         if st.button("Reset Session"):
             st.session_state.active_session = SessionState(traffic_source=traffic_source)
             st.session_state.pop("api_session_id", None)
             state = st.session_state.active_session
 
+    # Fetch recs through FastAPI (exercises Redis cache + Postgres logs) when available
+    cache_badge = "local in-process"
+    recs = None
+    if API_BASE_URL and "api_session_id" in st.session_state:
+        try:
+            r_rec = requests.get(
+                f"{API_BASE_URL}/sessions/{st.session_state.api_session_id}/recommendations",
+                params={"k": 10},
+                headers={"X-Traffic-Source": traffic_source},
+                timeout=3,
+            )
+            if r_rec.ok:
+                payload = r_rec.json()
+                recs = payload.get("recommendations", [])
+                cache_badge = "Redis HIT" if payload.get("cache_hit") else "Redis MISS (recomputed)"
+        except Exception:
+            recs = None
+
+    if recs is None:
+        raw_recs = sess_rec.recommend(state, k=10)
+        recs = pd.DataFrame(raw_recs).merge(movies, on="movie_id", how="left").to_dict("records")
+
     left_s, right_s = st.columns([1, 2])
     with left_s:
-        st.markdown(f"**Session Events ({len(state.events)})**")
+        st.markdown(f"**Session Events ({len(state.events)})** · `{cache_badge}`")
         if state.events:
             ev_rows = []
             title_map = dict(zip(movies["movie_id"], movies["title"]))
@@ -206,15 +231,35 @@ with tab_session:
         else:
             st.info("Add a click, like, watch, or search event to personalize this session.")
     with right_s:
-        st.markdown("**Updated Top 10 Recommendations**")
-        recs = sess_rec.recommend(state, k=10)
-        if recs:
-            rec_df = pd.DataFrame(recs).merge(movies, on="movie_id", how="left")
-            st.dataframe(
-                rec_df[["title", "genres", "session_score", "stage2_score", "final_score"]],
-                use_container_width=True,
-                hide_index=True,
-            )
+        st.markdown("**Updated Top 10 Recommendations (quick actions update instantly)**")
+        for rank, item in enumerate(recs[:10], start=1):
+            mid = int(item["movie_id"])
+            row_c1, row_c2, row_c3, row_c4 = st.columns([5, 1, 1, 1.3])
+            with row_c1:
+                st.markdown(
+                    f"**{rank}. {item['title']}**  \n"
+                    f"`{item['genres']}` · session `{item['session_score']:.3f}` · "
+                    f"lgbm `{item['stage2_score']:.3f}` · final `{item['final_score']:.3f}`"
+                )
+            with row_c2:
+                if st.button("Click", key=f"s_click_{rank}_{mid}"):
+                    _record_event(SessionEvent(event_type="click", movie_id=mid, traffic_source=traffic_source))
+                    st.rerun()
+            with row_c3:
+                if st.button("Like", key=f"s_like_{rank}_{mid}"):
+                    _record_event(SessionEvent(event_type="like", movie_id=mid, traffic_source=traffic_source))
+                    st.rerun()
+            with row_c4:
+                if st.button("Watch 15m", key=f"s_watch_{rank}_{mid}"):
+                    _record_event(
+                        SessionEvent(
+                            event_type="watch",
+                            movie_id=mid,
+                            watch_duration_sec=900.0,
+                            traffic_source=traffic_source,
+                        )
+                    )
+                    st.rerun()
 
 with tab_user:
     st.subheader("Compare Stage 1 Retrieval vs. Stage 2 Re-Ranking")
@@ -315,5 +360,21 @@ with tab_monitor:
                     st.metric("Avg Latency (ms)", f"{data.get('avg_latency_ms', 0):.2f}")
                     st.metric("Coverage", f"{data.get('coverage', 0):.4f}")
                     st.metric("CTR", f"{data.get('ctr', 0):.4f}")
+
+            db_resp = requests.get(f"{API_BASE_URL}/db/stats", timeout=3)
+            if db_resp.ok:
+                db_data = db_resp.json()
+                st.divider()
+                st.markdown("**PostgreSQL Persistence**")
+                if db_data.get("enabled") and db_data.get("stats"):
+                    s = db_data["stats"]
+                    d1, d2, d3, d4, d5 = st.columns(5)
+                    d1.metric("Movies", s.get("movies", 0))
+                    d2.metric("Sessions", s.get("sessions", 0))
+                    d3.metric("Events", s.get("user_events", 0))
+                    d4.metric("Rec Logs", s.get("recommendation_logs", 0))
+                    d5.metric("API Logs", s.get("api_request_logs", 0))
+                else:
+                    st.info("PostgreSQL is not configured (set `DATABASE_URL` to enable).")
         except Exception as exc:
             st.warning(f"Could not reach API monitoring endpoint: {exc}")

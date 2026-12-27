@@ -300,5 +300,70 @@ class DatabaseRepository:
             )
             db.commit()
 
+    def list_recent_sessions(self, limit: int = 20) -> list[dict[str, Any]]:
+        """Return the most recently updated sessions with event counts."""
+        from sqlalchemy import func
+
+        with self.SessionLocal() as db:
+            stmt = (
+                select(
+                    SessionRecord,
+                    func.count(UserEventRecord.id).label("event_count"),
+                )
+                .outerjoin(
+                    UserEventRecord,
+                    UserEventRecord.session_id == SessionRecord.session_id,
+                )
+                .group_by(SessionRecord.session_id)
+                .order_by(SessionRecord.updated_at.desc())
+                .limit(limit)
+            )
+            rows = db.execute(stmt).all()
+            return [
+                {
+                    "session_id": rec.session_id,
+                    "user_id": rec.user_id,
+                    "traffic_source": rec.traffic_source,
+                    "event_count": int(ev_count),
+                    "created_at": rec.created_at.isoformat(),
+                    "updated_at": rec.updated_at.isoformat(),
+                }
+                for rec, ev_count in rows
+            ]
+
+    def get_stats(self) -> dict[str, Any]:
+        """Return row counts across all persisted tables."""
+        from sqlalchemy import func
+
+        with self.SessionLocal() as db:
+            def _count(model: Any) -> int:
+                return int(db.scalar(select(func.count()).select_from(model)) or 0)
+
+            real_events = int(
+                db.scalar(
+                    select(func.count())
+                    .select_from(UserEventRecord)
+                    .where(UserEventRecord.traffic_source == "real")
+                )
+                or 0
+            )
+            sim_events = int(
+                db.scalar(
+                    select(func.count())
+                    .select_from(UserEventRecord)
+                    .where(UserEventRecord.traffic_source == "simulated")
+                )
+                or 0
+            )
+            return {
+                "movies": _count(MovieRecord),
+                "sessions": _count(SessionRecord),
+                "user_events": _count(UserEventRecord),
+                "real_events": real_events,
+                "simulated_events": sim_events,
+                "recommendation_logs": _count(RecommendationLogRecord),
+                "api_request_logs": _count(ApiRequestLogRecord),
+            }
+
     def close(self) -> None:
         self.engine.dispose()
