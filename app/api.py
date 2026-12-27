@@ -12,7 +12,7 @@ from fastapi import FastAPI, HTTPException, Query
 from src.data import load_movielens
 from src.features import FEATURE_COLUMNS, build_features
 from src.ranking import MovieRanker
-from src.retrieval import CandidateRetriever
+from src.retrieval import CandidateRetriever, find_movies_by_title
 
 
 def create_app(
@@ -85,6 +85,42 @@ def create_app(
             "user_id": user_id,
             "cold_start": is_cold_start,
             "recommendations": recommendations,
+        }
+
+    @app.get("/similar")
+    def similar(
+        title: str = Query(..., min_length=1),
+        k: int = Query(default=10, ge=1, le=50),
+    ) -> dict:
+        matches = find_movies_by_title(title, movies, limit=1)
+        if matches.empty:
+            raise HTTPException(
+                status_code=404, detail=f"No movie found matching '{title}'."
+            )
+
+        query_row = matches.iloc[0]
+        query_id = int(query_row["movie_id"])
+        sim_items = retriever.similar_movies(query_id, k=k)
+
+        similar_movies = []
+        for mid, score in sim_items:
+            meta = movie_lookup.get(mid, {"title": f"Movie {mid}", "genres": ""})
+            similar_movies.append(
+                {
+                    "movie_id": mid,
+                    "title": meta["title"],
+                    "genres": meta["genres"],
+                    "similarity": round(float(score), 4),
+                }
+            )
+
+        return {
+            "query_movie": {
+                "movie_id": query_id,
+                "title": query_row["title"],
+                "genres": query_row["genres"],
+            },
+            "similar_movies": similar_movies,
         }
 
     return app

@@ -145,3 +145,55 @@ class CandidateRetriever:
             if len(results) == k:
                 break
         return results
+
+    def similar_movies(self, movie_id: int, k: int = 10) -> list[tuple[int, float]]:
+        """Return up to ``k`` movies most similar to ``movie_id`` by cosine similarity.
+
+        Uses the learned SVD item embeddings (pure NumPy, so it is fast and
+        safe on macOS without triggering FAISS/OpenMP conflicts).
+        """
+        if self._item_factors is None:
+            raise RuntimeError(
+                "CandidateRetriever must be fit before calling similar_movies()."
+            )
+        if k <= 0:
+            return []
+
+        movie_id = int(movie_id)
+        matches = np.where(self._idx_to_movie == movie_id)[0]
+        if len(matches) == 0:
+            return []
+        target_idx = int(matches[0])
+
+        item_vecs = self._item_factors
+        norms = np.linalg.norm(item_vecs, axis=1)
+        target_norm = norms[target_idx]
+        if target_norm == 0.0:
+            return []
+
+        safe_norms = np.where(norms == 0.0, 1.0, norms)
+        sims = (item_vecs @ item_vecs[target_idx]) / (safe_norms * target_norm)
+        sims[target_idx] = -np.inf  # Never recommend the movie itself
+
+        top_k = min(k, len(self._idx_to_movie) - 1)
+        if top_k <= 0:
+            return []
+
+        top_indices = np.argsort(-sims)[:top_k]
+        return [
+            (int(self._idx_to_movie[idx]), float(sims[idx]))
+            for idx in top_indices
+            if np.isfinite(sims[idx])
+        ]
+
+
+def find_movies_by_title(
+    query: str, movies: pd.DataFrame, limit: int = 10
+) -> pd.DataFrame:
+    """Case-insensitive substring search over MovieLens titles."""
+    cleaned = query.strip()
+    if not cleaned or movies.empty:
+        return movies.iloc[0:0]
+    mask = movies["title"].astype(str).str.contains(cleaned, case=False, regex=False)
+    return movies.loc[mask].head(limit).reset_index(drop=True)
+

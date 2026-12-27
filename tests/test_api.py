@@ -82,3 +82,23 @@ def test_recommend_cold_start_user_with_fallback():
     data = resp.json()
     assert data["cold_start"] is True
     assert len(data["recommendations"]) == 2
+
+
+def test_similar_movies_endpoint():
+    client = _build_test_client()
+    resp = client.get("/similar?title=alpha&k=2")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["query_movie"]["movie_id"] == 10
+    assert len(data["similar_movies"]) == 2
+    assert all(m["movie_id"] != 10 for m in data["similar_movies"])
+    assert {"movie_id", "title", "genres", "similarity"} <= set(
+        data["similar_movies"][0].keys()
+    )
+
+
+def test_similar_movies_not_found():
+    client = _build_test_client()
+    resp = client.get("/similar?title=nonexistent_xyz&k=2")
+    assert resp.status_code == 404
+

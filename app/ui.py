@@ -11,15 +11,15 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-import numpy as np
 import pandas as pd
 import streamlit as st
 
 from src.data import load_movielens
 from src.features import FEATURE_COLUMNS, build_features
+from src.retrieval import find_movies_by_title
 
 st.set_page_config(page_title="Two-Stage Movie Recommender", layout="wide")
-st.title("🎬 Two-Stage Movie Recommender (SVD + FAISS → LightGBM)")
+st.title("🎬 Two-Stage Movie Recommender")
 
 
 @st.cache_resource
@@ -49,57 +49,105 @@ if metrics:
         delta=f"{delta:+.4f}",
     )
 
-st.sidebar.header("Controls")
-sample_users = sorted(list(retriever._user_to_idx.keys()))[:200]
-user_id = st.sidebar.number_input(
-    "User ID", min_value=1, max_value=10000, value=int(sample_users[0])
-)
-top_k = st.sidebar.slider("Top-K recommendations", min_value=5, max_value=20, value=10)
-
-user_history = (
-    ratings[ratings["user_id"] == user_id]
-    .merge(movies, on="movie_id", how="left")
-    .sort_values(["rating", "timestamp"], ascending=[False, False])
-    .head(10)
+tab_similar, tab_user = st.tabs(
+    ["🔎 Find Similar Movies", "👤 Personalized (By User ID)"]
 )
 
-st.subheader(f"User {user_id} — Top Rated Watch History")
-if user_history.empty:
-    st.info("Cold-start user: no history found. Falling back to popular movies.")
-else:
-    st.dataframe(
-        user_history[["title", "genres", "rating"]],
-        use_container_width=True,
-        hide_index=True,
+with tab_similar:
+    st.subheader("Type a movie you liked to find similar movies")
+    query = st.text_input(
+        "Movie title",
+        value="Toy Story",
+        placeholder="e.g., Matrix, Godfather, Jurassic Park, Titanic",
+    )
+    sim_k = st.slider(
+        "Number of similar movies", min_value=5, max_value=20, value=10, key="sim_k"
     )
 
-candidates = retriever.retrieve(int(user_id), k=max(50, top_k), exclude_seen=True)
-cand_df = pd.DataFrame(
-    [
-        {"user_id": int(user_id), "movie_id": int(mid), "retrieval_score": float(sc)}
-        for mid, sc in candidates
-    ]
-)
-feats = build_features(cand_df, ratings, movies)
-stage2_scores = ranker.predict(feats[FEATURE_COLUMNS])
+    if query.strip():
+        matches = find_movies_by_title(query, movies, limit=15)
+        if matches.empty:
+            st.warning(f"No movies found matching '{query}'. Try another title.")
+        else:
+            options = {
+                f"{row['title']} ({row['genres']})": int(row["movie_id"])
+                for _, row in matches.iterrows()
+            }
+            selected_label = st.selectbox("Select matching movie", list(options.keys()))
+            selected_id = options[selected_label]
 
-cand_view = cand_df.merge(movies, on="movie_id", how="left")
-cand_view["stage2_score"] = stage2_scores
+            sim_results = retriever.similar_movies(selected_id, k=sim_k)
+            if not sim_results:
+                st.info(
+                    "This movie has no training interactions in the SVD embeddings yet."
+                )
+            else:
+                sim_df = pd.DataFrame(sim_results, columns=["movie_id", "similarity"])
+                sim_df = sim_df.merge(movies, on="movie_id", how="left")
+                sim_df["similarity"] = sim_df["similarity"].round(4)
+                st.dataframe(
+                    sim_df[["title", "genres", "similarity"]],
+                    use_container_width=True,
+                    hide_index=True,
+                )
 
-left, right = st.columns(2)
-with left:
-    st.subheader("Stage 1 — SVD + FAISS Candidates")
-    st.dataframe(
-        cand_view[["title", "genres", "retrieval_score"]].head(top_k),
-        use_container_width=True,
-        hide_index=True,
+with tab_user:
+    st.subheader("Compare Stage 1 Retrieval vs. Stage 2 Re-Ranking")
+    sample_users = sorted(list(retriever._user_to_idx.keys()))[:200]
+    ctrl1, ctrl2 = st.columns([1, 1])
+    with ctrl1:
+        user_id = st.number_input(
+            "User ID", min_value=1, max_value=10000, value=int(sample_users[0])
+        )
+    with ctrl2:
+        top_k = st.slider(
+            "Top-K recommendations", min_value=5, max_value=20, value=10, key="user_k"
+        )
+
+    user_history = (
+        ratings[ratings["user_id"] == user_id]
+        .merge(movies, on="movie_id", how="left")
+        .sort_values(["rating", "timestamp"], ascending=[False, False])
+        .head(10)
     )
 
-with right:
-    st.subheader("Stage 2 — LightGBM Re-Ranked")
-    reranked = cand_view.sort_values("stage2_score", ascending=False).head(top_k)
-    st.dataframe(
-        reranked[["title", "genres", "stage2_score", "retrieval_score"]],
-        use_container_width=True,
-        hide_index=True,
+    st.markdown(f"**User {user_id} — Top Rated Watch History**")
+    if user_history.empty:
+        st.info("Cold-start user: no history found. Falling back to popular movies.")
+    else:
+        st.dataframe(
+            user_history[["title", "genres", "rating"]],
+            use_container_width=True,
+            hide_index=True,
+        )
+
+    candidates = retriever.retrieve(int(user_id), k=max(50, top_k), exclude_seen=True)
+    cand_df = pd.DataFrame(
+        [
+            {"user_id": int(user_id), "movie_id": int(mid), "retrieval_score": float(sc)}
+            for mid, sc in candidates
+        ]
     )
+    feats = build_features(cand_df, ratings, movies)
+    stage2_scores = ranker.predict(feats[FEATURE_COLUMNS])
+
+    cand_view = cand_df.merge(movies, on="movie_id", how="left")
+    cand_view["stage2_score"] = stage2_scores
+
+    left, right = st.columns(2)
+    with left:
+        st.markdown("**Stage 1 — SVD Retrieval Candidates**")
+        st.dataframe(
+            cand_view[["title", "genres", "retrieval_score"]].head(top_k),
+            use_container_width=True,
+            hide_index=True,
+        )
+
+    with right:
+        st.markdown("**Stage 2 — LightGBM Re-Ranked**")
+        reranked = cand_view.sort_values("stage2_score", ascending=False).head(top_k)
+        st.dataframe(
+            reranked[["title", "genres", "stage2_score", "retrieval_score"]],
+            use_container_width=True,
+            hide_index=True,
+        )

@@ -73,3 +73,41 @@ def test_retrieve_numpy_matches_faiss():
     assert [mid for mid, _ in f_res] == [mid for mid, _ in n_res]
     for (_, fs), (_, ns) in zip(f_res, n_res):
         assert abs(fs - ns) < 1e-5
+
+
+def test_similar_movies_excludes_self_and_sorts_desc():
+    ratings = _sample_ratings()
+    retriever = CandidateRetriever(use_faiss=False).fit(ratings, n_factors=2)
+
+    results = retriever.similar_movies(movie_id=10, k=3)
+
+    assert len(results) == 3
+    ids = [mid for mid, _ in results]
+    assert 10 not in ids
+    scores = [sc for _, sc in results]
+    assert scores == sorted(scores, reverse=True)
+    assert all(-1.01 <= sc <= 1.01 for sc in scores)
+
+
+def test_similar_movies_unknown_movie_returns_empty():
+    ratings = _sample_ratings()
+    retriever = CandidateRetriever(use_faiss=False).fit(ratings, n_factors=2)
+
+    assert retriever.similar_movies(movie_id=99999, k=5) == []
+
+
+def test_find_movies_by_title_case_insensitive():
+    from src.retrieval import find_movies_by_title
+
+    movies = pd.DataFrame(
+        {
+            "movie_id": [1, 2, 3],
+            "title": ["Toy Story (1995)", "Toy Story 2 (1999)", "The Matrix (1999)"],
+            "genres": ["Animation|Comedy", "Animation|Comedy", "Action|Sci-Fi"],
+        }
+    )
+
+    matches = find_movies_by_title("toy story", movies, limit=5)
+    assert list(matches["movie_id"]) == [1, 2]
+    assert find_movies_by_title("", movies).empty
+
