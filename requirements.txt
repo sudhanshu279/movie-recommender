@@ -14,5 +14,5 @@ alembic>=1.13.0
 psycopg[binary]>=3.1.0
 redis>=5.0.0
 mlflow>=2.14.0
-torch>=2.2.0
 pytest>=8.0.0
+# Optional for GRU4Rec benchmark (Linux/Apple Silicon): pip install -r requirements-torch.txt

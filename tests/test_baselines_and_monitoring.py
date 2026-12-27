@@ -28,7 +28,7 @@ def test_mrr_at_k_known_values():
     assert mrr_at_k([], {10}, k=5) == 0.0
 
 
-def test_popularity_itemknn_and_gru4rec_recommend_unseen():
+def test_popularity_and_itemknn_recommend_unseen():
     ratings = _sample_ratings()
 
     pop = PopularityRecommender().fit(ratings)
@@ -41,6 +41,12 @@ def test_popularity_itemknn_and_gru4rec_recommend_unseen():
     assert len(knn_ids) == 2
     assert {10, 11, 12}.isdisjoint(knn_ids)
 
+
+def test_gru4rec_recommends_unseen():
+    import pytest
+
+    pytest.importorskip("torch")
+    ratings = _sample_ratings()
     gru = GRU4RecRecommender(embedding_dim=8, hidden_dim=16, epochs=1).fit(ratings)
     gru_ids = [mid for mid, _ in gru.recommend(user_id=1, k=2)]
     assert len(gru_ids) == 2
