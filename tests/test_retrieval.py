@@ -59,3 +59,17 @@ def test_retrieve_can_include_seen_items():
     results = retriever.retrieve(user_id=1, k=6, exclude_seen=False)
 
     assert len(results) == 6
+
+
+def test_retrieve_numpy_matches_faiss():
+    ratings = _sample_ratings()
+    faiss_ret = CandidateRetriever(use_faiss=True).fit(ratings, n_factors=2)
+    numpy_ret = CandidateRetriever(use_faiss=False).fit(ratings, n_factors=2)
+
+    assert numpy_ret._index is None
+    f_res = faiss_ret.retrieve(user_id=1, k=3, exclude_seen=True)
+    n_res = numpy_ret.retrieve(user_id=1, k=3, exclude_seen=True)
+
+    assert [mid for mid, _ in f_res] == [mid for mid, _ in n_res]
+    for (_, fs), (_, ns) in zip(f_res, n_res):
+        assert abs(fs - ns) < 1e-5
