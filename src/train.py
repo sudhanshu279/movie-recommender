@@ -110,6 +110,8 @@ def train_and_evaluate(
     stage1_ndcg_10: list[float] = []
     stage2_ndcg_10: list[float] = []
 
+    test_rows: list[dict] = []
+    stage1_by_user: dict[int, list[int]] = {}
     for uid in eval_users:
         relevant = test_pos[uid]
         cands = retriever.retrieve(uid, k=n_candidates, exclude_seen=True)
@@ -117,20 +119,24 @@ def train_and_evaluate(
             continue
 
         stage1_ids = [mid for mid, _ in cands]
+        stage1_by_user[uid] = stage1_ids
         recalls_50.append(recall_at_k(stage1_ids, relevant, k=n_candidates))
         stage1_ndcg_10.append(ndcg_at_k(stage1_ids, relevant, k=10))
 
-        cand_df = pd.DataFrame(
-            [
+        for mid, sc in cands:
+            test_rows.append(
                 {"user_id": int(uid), "movie_id": int(mid), "retrieval_score": float(sc)}
-                for mid, sc in cands
-            ]
-        )
-        feats = build_features(cand_df, train_full, movies)
-        scores = ranker.predict(feats[FEATURE_COLUMNS])
-        order = np.argsort(-scores)
-        stage2_ids = [stage1_ids[i] for i in order]
-        stage2_ndcg_10.append(ndcg_at_k(stage2_ids, relevant, k=10))
+            )
+
+    if test_rows:
+        all_test_cands = pd.DataFrame(test_rows)
+        all_test_feats = build_features(all_test_cands, train_full, movies)
+        all_test_feats["stage2_score"] = ranker.predict(all_test_feats[FEATURE_COLUMNS])
+
+        for uid, group in all_test_feats.groupby("user_id", sort=False):
+            reranked = group.sort_values("stage2_score", ascending=False)
+            stage2_ids = [int(mid) for mid in reranked["movie_id"]]
+            stage2_ndcg_10.append(ndcg_at_k(stage2_ids, test_pos[int(uid)], k=10))
 
     metrics = {
         "n_eval_users": len(stage1_ndcg_10),
